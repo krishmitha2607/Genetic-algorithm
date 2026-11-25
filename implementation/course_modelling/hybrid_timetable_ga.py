@@ -1,0 +1,381 @@
+"""Research-oriented hybrid GA for university exam/course timetabling.
+
+A chromosome is one (timeslot, room_index) pair per course. Lower objective
+values are better. No third-party packages are required.
+"""
+from __future__ import annotations
+import argparse, csv, json, math, multiprocessing as mp, random
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+@dataclass
+class Individual:
+    genes: list[tuple[int, int]]
+    objectives: tuple[float, float, float] = (math.inf, math.inf, math.inf)
+    rank: int = 10**9
+    crowding: float = 0.0
+
+    def clone(self):
+        return Individual(self.genes[:], self.objectives, self.rank, self.crowding)
+
+class TimetablingProblem:
+    def __init__(self, courses, students_per_course, conflicts, rooms, days=5, periods_per_day=9,
+                 enrollments=None, soft_weights=None):
+        self.courses = courses
+        self.students_per_course = students_per_course
+        self.conflicts = conflicts
+        self.rooms = rooms
+        self.days, self.periods_per_day = days, periods_per_day
+        self.n_slots = days * periods_per_day
+        self.n = len(courses)
+        self.allowed_slots = {i: set(range(self.n_slots)) for i in range(self.n)}
+        self.enrollments = enrollments or {}
+        self.soft_weights = {'max_two_per_day': 3.0, 'consecutive': 2.0, 'last_period': 1.0,
+                             **(soft_weights or {})}
+        if not self.n or not rooms:
+            raise ValueError('At least one course and one room are required.')
+        if len(conflicts) != self.n or any(len(r) != self.n for r in conflicts):
+            raise ValueError('Conflict matrix dimensions do not match courses.')
+        for i, c in enumerate(courses):
+            if c['id'] not in students_per_course:
+                raise ValueError(f"Missing enrollment count for course {c['id']}")
+
+    def feasible_timeslots(self, i):
+        return sorted(self.allowed_slots.get(i, set(range(self.n_slots))))
+
+    def update_enrollment(self, course_id, new_count):
+        if course_id not in self.students_per_course or int(new_count) < 0:
+            raise ValueError('Unknown course or invalid enrollment count.')
+        self.students_per_course[course_id] = int(new_count)
+
+    def block_timeslot(self, course_id, timeslot):
+        i = self.courses_index.get(course_id)
+        if i is None or not 0 <= int(timeslot) < self.n_slots:
+            raise ValueError('Unknown course or timeslot out of range.')
+        self.allowed_slots[i].discard(int(timeslot))
+        if not self.allowed_slots[i]:
+            raise ValueError(f'No available timeslots remain for {course_id}.')
+
+    def allow_timeslot(self, course_id, timeslot):
+        i = self.courses_index.get(course_id)
+        if i is None or not 0 <= int(timeslot) < self.n_slots:
+            raise ValueError('Unknown course or timeslot out of range.')
+        self.allowed_slots[i].add(int(timeslot))
+
+    def feasible_rooms(self, i):
+        c = self.courses[i]
+        count = self.students_per_course[c['id']]
+        required = c.get('required_features', [])
+        return [r for r, room in enumerate(self.rooms)
+                if room['capacity'] >= count and set(required).issubset(room.get('features', []))]
+
+    def evaluate(self, ind):
+        hard = 0
+        # Course/student conflict in same timeslot.
+        for i in range(self.n):
+            ti, ri = ind.genes[i]
+            if not (0 <= ti < self.n_slots and 0 <= ri < len(self.rooms)):
+                hard += 1
+            elif ti not in self.allowed_slots.get(i, set(range(self.n_slots))):
+                hard += 1
+                continue
+            if not self.feasible_rooms(i) or ri not in self.feasible_rooms(i):
+                hard += 1
+            for j in range(i + 1, self.n):
+                tj, rj = ind.genes[j]
+                if self.conflicts[i][j] and ti == tj:
+                    hard += 1
+                if ti == tj and ri == rj:
+                    hard += 1
+        # Objective 2: student-facing soft violations.
+        soft = 0.0
+        if self.enrollments:
+            for enrolled in self.enrollments.values():
+                valid = [self.courses_index[c] for c in enrolled if c in self.courses_index]
+                by_day = defaultdict(list)
+                for i in valid:
+                    t = ind.genes[i][0]
+                    by_day[t // self.periods_per_day].append(t % self.periods_per_day)
+                    if t % self.periods_per_day == self.periods_per_day - 1:
+                        soft += self.soft_weights['last_period']
+                for periods in by_day.values():
+                    if len(periods) > 2:
+                        soft += (len(periods) - 2) * self.soft_weights['max_two_per_day']
+                    periods.sort()
+                    soft += sum(self.soft_weights['consecutive'] for a, b in zip(periods, periods[1:]) if b-a == 1)
+        else:
+            # Toronto .stu data are converted to enrollment lists by parser.
+            for i in range(self.n):
+                for j in range(i+1, self.n):
+                    if self.conflicts[i][j]:
+                        ti, tj = ind.genes[i][0], ind.genes[j][0]
+                        if ti // self.periods_per_day == tj // self.periods_per_day:
+                            soft += 0.25 * self.soft_weights['max_two_per_day']
+                        if abs(ti-tj) == 1:
+                            soft += self.soft_weights['consecutive']
+                        if ti % self.periods_per_day == self.periods_per_day-1 or tj % self.periods_per_day == self.periods_per_day-1:
+                            soft += 0.5 * self.soft_weights['last_period']
+        # Objective 3: room utilisation imbalance (lower is more balanced).
+        usage = Counter()
+        for i, (t, r) in enumerate(ind.genes):
+            if 0 <= r < len(self.rooms):
+                usage[r] += self.students_per_course[self.courses[i]['id']]
+        loads = [usage[r] / max(1, self.rooms[r]['capacity']) for r in range(len(self.rooms))]
+        mean = sum(loads)/len(loads)
+        imbalance = sum((x-mean)**2 for x in loads)/len(loads)
+        ind.objectives = (float(hard), float(soft), float(imbalance))
+        return ind.objectives
+
+    @property
+    def courses_index(self):
+        return {c['id']: i for i, c in enumerate(self.courses)}
+
+    def repair(self, ind, rng):
+        # Greedy conflict-aware repair; retains a valid room whenever possible.
+        order = sorted(range(self.n), key=lambda i: sum(self.conflicts[i]), reverse=True)
+        placed = {}
+        for i in order:
+            rooms = self.feasible_rooms(i)
+            if not rooms:
+                continue
+            candidates = self.feasible_timeslots(i); rng.shuffle(candidates)
+            if not candidates: candidates = list(range(self.n_slots))
+            best = None; best_cost = math.inf
+            for t in candidates:
+                for r in rooms:
+                    cost = sum(1 for j in placed if self.conflicts[i][j] and placed[j][0] == t)
+                    cost += sum(1 for j in placed if placed[j] == (t, r))
+                    if cost < best_cost:
+                        best, best_cost = (t, r), cost
+                    if cost == 0: break
+                if best_cost == 0: break
+            if best is not None:
+                ind.genes[i] = best; placed[i] = best
+        return ind
+
+    def validate(self, ind):
+        self.evaluate(ind)
+        return {'hard_violations': int(ind.objectives[0]), 'soft_score': ind.objectives[1],
+                'room_imbalance': ind.objectives[2], 'feasible': ind.objectives[0] == 0}
+
+# NSGA-II multi-objective ranking and crowding distance.
+def dominates(a, b):
+    return all(x <= y for x, y in zip(a.objectives, b.objectives)) and any(x < y for x, y in zip(a.objectives, b.objectives))
+
+def nsga_rank(pop):
+    fronts, domination_count, dominated = [[]], [0]*len(pop), [[] for _ in pop]
+    for p in range(len(pop)):
+        for q in range(len(pop)):
+            if p == q: continue
+            if dominates(pop[p], pop[q]): dominated[p].append(q)
+            elif dominates(pop[q], pop[p]): domination_count[p] += 1
+        if domination_count[p] == 0:
+            pop[p].rank = 0; fronts[0].append(p)
+    k = 0
+    while k < len(fronts) and fronts[k]:
+        nxt=[]
+        for p in fronts[k]:
+            for q in dominated[p]:
+                domination_count[q] -= 1
+                if domination_count[q] == 0:
+                    pop[q].rank = k+1; nxt.append(q)
+        if nxt: fronts.append(nxt)
+        k += 1
+    for front in fronts:
+        if not front: continue
+        for idx in front: pop[idx].crowding = 0.0
+        for m in range(3):
+            ordered = sorted(front, key=lambda i: pop[i].objectives[m])
+            pop[ordered[0]].crowding = pop[ordered[-1]].crowding = math.inf
+            lo, hi = pop[ordered[0]].objectives[m], pop[ordered[-1]].objectives[m]
+            if hi == lo: continue
+            for x in range(1, len(ordered)-1):
+                pop[ordered[x]].crowding += (pop[ordered[x+1]].objectives[m]-pop[ordered[x-1]].objectives[m])/(hi-lo)
+    return [[pop[i] for i in f] for f in fronts if f]
+
+def select_parent(pop, rng, method='tournament'):
+    if method == 'roulette':
+        # Rank-based roulette avoids negative/zero raw fitness problems.
+        weights = [1.0/(1+p.rank) for p in pop]
+        return rng.choices(pop, weights=weights, k=1)[0]
+    if method == 'rank':
+        ordered = sorted(pop, key=lambda p: (p.rank, -p.crowding))
+        return rng.choice(ordered[:max(2, len(ordered)//2)])
+    a,b = rng.sample(pop, 2)
+    return min((a,b), key=lambda p: (p.rank, -p.crowding))
+
+def crossover(a, b, rng, mode='multi_point'):
+    n=len(a.genes)
+    if n < 2: return a.clone(), b.clone()
+    x,y=a.clone(),b.clone()
+    if mode == 'uniform':
+        for i in range(n):
+            if rng.random()<0.5: x.genes[i],y.genes[i]=y.genes[i],x.genes[i]
+    elif mode == 'single_point':
+        p=rng.randrange(1,n); x.genes[p:],y.genes[p:]=y.genes[p:],x.genes[p:]
+    else:
+        cuts=sorted(rng.sample(range(1,n), min(2,n-1)))
+        if len(cuts)==1: cuts.append(n)
+        p,q=cuts; x.genes[p:q],y.genes[p:q]=y.genes[p:q],x.genes[p:q]
+    return x,y
+
+class HybridGeneticAlgorithm:
+    def __init__(self, problem, population_size=60, generations=200, crossover_rate=.85,
+                 mutation_rate=.08, selection='tournament', crossover='multi_point',
+                 local_search=True, tabu_size=20, adaptive=True, seed=42):
+        self.p=problem; self.size=max(4,population_size); self.generations=generations
+        self.pc=crossover_rate; self.pm=mutation_rate; self.selection=selection; self.cross=crossover
+        self.local_search=local_search; self.tabu_size=tabu_size; self.adaptive=adaptive
+        self.rng=random.Random(seed); self.history=[]; self.tabu=[]
+
+    def make_individual(self):
+        genes=[]
+        for i in range(self.p.n):
+            rooms=self.p.feasible_rooms(i) or list(range(len(self.p.rooms)))
+            slots=self.p.feasible_timeslots(i) or list(range(self.p.n_slots))
+            genes.append((self.rng.choice(slots), self.rng.choice(rooms)))
+        ind=Individual(genes); self.p.repair(ind,self.rng); self.p.evaluate(ind); return ind
+
+    def mutate(self, ind, rate):
+        for i in range(self.p.n):
+            if self.rng.random() < rate:
+                rooms=self.p.feasible_rooms(i) or list(range(len(self.p.rooms)))
+                t,r=ind.genes[i]
+                if self.rng.random()<.7: ind.genes[i]=(self.rng.choice(self.p.feasible_timeslots(i) or list(range(self.p.n_slots))),r)
+                else: ind.genes[i]=(t,self.rng.choice(rooms))
+        return ind
+
+    def local_improve(self, ind, steps=10):
+        current=ind.clone(); self.p.evaluate(current); best=current.clone()
+        for _ in range(steps):
+            cand=current.clone(); move=self.rng.random()
+            if move < .55: # move one course
+                i=self.rng.randrange(self.p.n); rooms=self.p.feasible_rooms(i) or list(range(len(self.p.rooms)))
+                cand.genes[i]=(self.rng.choice(self.p.feasible_timeslots(i) or list(range(self.p.n_slots))),self.rng.choice(rooms))
+            elif move < .85 and self.p.n>1: # swap two course slots (swap neighbourhood)
+                i,j=self.rng.sample(range(self.p.n),2); ti,ri=cand.genes[i]; tj,rj=cand.genes[j]
+                cand.genes[i]=(tj,ri); cand.genes[j]=(ti,rj)
+            else: # segment reversal / 2-opt-style neighbourhood
+                if self.p.n>2:
+                    i,j=sorted(self.rng.sample(range(self.p.n),2)); cand.genes[i:j+1]=reversed(cand.genes[i:j+1])
+            self.p.repair(cand,self.rng); self.p.evaluate(cand)
+            key=tuple(cand.genes)
+            tabu=key in self.tabu
+            if (not tabu or dominates(cand,best)) and (dominates(cand,current) or cand.objectives < current.objectives):
+                current=cand
+                if dominates(cand,best) or cand.objectives < best.objectives: best=cand.clone()
+            self.tabu.append(key)
+            if len(self.tabu)>self.tabu_size: self.tabu.pop(0)
+        return best
+
+    def run(self):
+        pop=[self.make_individual() for _ in range(self.size)]
+        nsga_rank(pop); best_scalar=math.inf; stagnant=0
+        for gen in range(self.generations):
+            # Adaptive parameter control: raise mutation during stagnation.
+            rate=min(.35,self.pm*(1.0+min(3.0,stagnant/12))) if self.adaptive else self.pm
+            crossover_rate=max(.55,min(.95,self.pc*(1.0 + (0.03 if stagnant >= 5 else -0.01)))) if self.adaptive else self.pc
+            children=[]
+            while len(children)<self.size:
+                p1=select_parent(pop,self.rng,self.selection); p2=select_parent(pop,self.rng,self.selection)
+                if self.rng.random()<crossover_rate: c1,c2=crossover(p1,p2,self.rng,self.cross)
+                else: c1,c2=p1.clone(),p2.clone()
+                for c in (c1,c2):
+                    self.mutate(c,rate); self.p.repair(c,self.rng); self.p.evaluate(c)
+                    if self.local_search and self.rng.random()<.25: c=self.local_improve(c,steps=5)
+                    children.append(c)
+                    if len(children)>=self.size: break
+            combined=pop+children
+            fronts=nsga_rank(combined); new=[]
+            for front in fronts:
+                if len(new)+len(front)<=self.size: new.extend(front)
+                else:
+                    front.sort(key=lambda x:x.crowding,reverse=True)
+                    new.extend(front[:self.size-len(new)]); break
+            pop=new; nsga_rank(pop)
+            best=min(pop,key=lambda x:(x.objectives[0],x.objectives[1],x.objectives[2]))
+            scalar=best.objectives[0]*1e9+best.objectives[1]*1e3+best.objectives[2]
+            stagnant=stagnant+1 if scalar>=best_scalar else 0
+            best_scalar=min(best_scalar,scalar)
+            self.history.append({'generation':gen,'hard':best.objectives[0],'soft':best.objectives[1],
+                                 'room_imbalance':best.objectives[2],'mutation_rate':rate,
+                                 'crossover_rate':crossover_rate,'pareto_size':len(fronts[0]) if fronts else 0})
+            if best.objectives[0]==0 and best.objectives[1]==0: break
+        pareto=nsga_rank(pop)[0]
+        return min(pareto,key=lambda x:(x.objectives[0],x.objectives[1],x.objectives[2])), pareto
+
+# Optional process-parallel independent GA runs. Each worker evolves an independent island.
+def _island_worker(args):
+    problem, kwargs, seed = args
+    kwargs=dict(kwargs); kwargs['seed']=seed
+    ga=HybridGeneticAlgorithm(problem,**kwargs); best,front=ga.run()
+    return best, front, ga.history
+
+def run_parallel_islands(problem, workers=2, **kwargs):
+    workers=max(1,int(workers))
+    seeds=[kwargs.pop('seed',42)+i*997 for i in range(workers)]
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        results=list(pool.map(_island_worker,[(problem,kwargs,s) for s in seeds]))
+    candidates=[x[0] for x in results]
+    nsga_rank(candidates)
+    return min(candidates,key=lambda x:(x.objectives[0],x.objectives[1],x.objectives[2])), results
+
+def parse_toronto(crs_path, stu_path):
+    courses=[]; counts={}
+    for line in Path(crs_path).read_text().splitlines():
+        parts=line.split()
+        if len(parts)>=2:
+            cid=parts[0]; count=int(parts[1]); courses.append({'id':cid,'name':cid}); counts[cid]=count
+    idx={c['id']:i for i,c in enumerate(courses)}; conflicts=[[False]*len(courses) for _ in courses]
+    enrollments={}
+    for sid,line in enumerate(Path(stu_path).read_text().splitlines()):
+        ids=[x for x in line.split() if x in idx]; enrollments[f'S{sid+1}']=ids
+        for a in range(len(ids)):
+            for b in range(a+1,len(ids)):
+                i,j=idx[ids[a]],idx[ids[b]]; conflicts[i][j]=conflicts[j][i]=True
+    return courses,counts,conflicts,enrollments
+
+def make_demo_rooms(courses, counts, number=None):
+    # Toronto benchmark files do not include room capacities/features.
+    n=number or max(5,math.ceil(len(courses)/8))
+    max_count=max(counts.values())
+    return [{'id':f'R{i+1}','capacity':max_count+25,'features':[]} for i in range(n)]
+
+def save_outputs(best, problem, out_dir, history=None):
+    out=Path(out_dir); out.mkdir(parents=True,exist_ok=True)
+    with (out/'timetable.csv').open('w',newline='') as f:
+        w=csv.writer(f); w.writerow(['course_id','timeslot','day','period','room'])
+        for i,(slot,room) in enumerate(best.genes):
+            w.writerow([problem.courses[i]['id'],slot,slot//problem.periods_per_day+1,
+                        slot%problem.periods_per_day+1,problem.rooms[room]['id']])
+    (out/'metrics.json').write_text(json.dumps(problem.validate(best),indent=2))
+    if history is not None:
+        with (out/'convergence.csv').open('w',newline='') as f:
+            w=csv.DictWriter(f,fieldnames=history[0].keys() if history else ['generation']); w.writeheader(); w.writerows(history)
+
+def main():
+    ap=argparse.ArgumentParser(description='Hybrid multi-objective GA timetable generator')
+    ap.add_argument('--dataset',default='car-s-91'); ap.add_argument('--population',type=int,default=60)
+    ap.add_argument('--generations',type=int,default=200); ap.add_argument('--workers',type=int,default=1)
+    ap.add_argument('--seed',type=int,default=42); ap.add_argument('--selection',choices=['tournament','rank','roulette'],default='tournament')
+    ap.add_argument('--crossover',choices=['single_point','multi_point','uniform'],default='multi_point')
+    ap.add_argument('--out',default='outputs'); ap.add_argument('--no-local-search',action='store_true')
+    args=ap.parse_args(); root=Path(__file__).resolve().parents[2]
+    base=root/'dataset_exam'/'toronto'/args.dataset
+    courses,counts,conflicts,enrollments=parse_toronto(str(base)+'.crs',str(base)+'.stu')
+    rooms=make_demo_rooms(courses,counts)
+    p=TimetablingProblem(courses,counts,conflicts,rooms,enrollments=enrollments)
+    kw=dict(population_size=args.population,generations=args.generations,selection=args.selection,
+            crossover=args.crossover,local_search=not args.no_local_search,seed=args.seed)
+    if args.workers>1:
+        best,_=run_parallel_islands(p,workers=args.workers,**kw); history=None
+    else:
+        ga=HybridGeneticAlgorithm(p,**kw); best,pareto=ga.run(); history=ga.history
+    save_outputs(best,p,args.out,history)
+    print('Best objectives (hard, soft, room imbalance):',best.objectives)
+    print('Validation:',p.validate(best)); print('Saved timetable and metrics to',args.out)
+
+if __name__=='__main__': main()
