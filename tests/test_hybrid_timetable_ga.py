@@ -30,3 +30,39 @@ class TimetableTests(unittest.TestCase):
         self.assertGreaterEqual(len(ga.history),1); self.assertLessEqual(len(ga.history),3)
 
 if __name__=='__main__': unittest.main()
+
+class ITCCourseDatasetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from hybrid_timetable_ga import parse_itc_course_dataset
+        cls.root = Path(__file__).resolve().parents[1]
+        cls.problem = parse_itc_course_dataset(cls.root / 'dataset_course' / 'comp01.ctt')
+
+    def test_itc_parser_expands_each_course_into_lectures(self):
+        self.assertEqual(len(self.problem.course_specs), 30)
+        self.assertEqual(self.problem.n, 160)
+
+    def test_course_lectures_are_conflicting(self):
+        lecture_indices = [i for i, event in enumerate(self.problem.courses)
+                           if event['course_id'] == 'c0001']
+        self.assertGreater(len(lecture_indices), 1)
+        a, b = lecture_indices[:2]
+        self.assertTrue(self.problem.conflicts[a][b])
+
+    def test_unavailable_periods_are_removed(self):
+        i = next(i for i, event in enumerate(self.problem.courses)
+                 if event['course_id'] == 'c0001')
+        self.assertTrue(set(range(24, 30)).isdisjoint(self.problem.feasible_timeslots(i)))
+
+    def test_room_capacity_is_a_soft_constraint(self):
+        i = next(i for i, event in enumerate(self.problem.courses)
+                 if event['course_id'] == 'c0001')
+        self.assertEqual(len(self.problem.feasible_rooms(i)), len(self.problem.rooms))
+
+    def test_hybrid_ga_runs_on_comp01(self):
+        from hybrid_timetable_ga import HybridGeneticAlgorithm
+        ga = HybridGeneticAlgorithm(self.problem, population_size=8, generations=3, seed=7)
+        best, front = ga.run()
+        self.assertEqual(len(best.genes), self.problem.n)
+        self.assertTrue(front)
+        self.assertEqual(self.problem.validate(best)['hard_violations'], 0)

@@ -324,6 +324,201 @@ def run_parallel_islands(problem, workers=2, **kwargs):
     nsga_rank(candidates)
     return min(candidates,key=lambda x:(x.objectives[0],x.objectives[1],x.objectives[2])), results
 
+
+class ITCCourseTimetablingProblem(TimetablingProblem):
+    """ITC-2007 curriculum-based course timetabling model.
+
+    Each chromosome gene represents one lecture (not one whole course).
+    Hard constraints: teacher/curriculum/course conflicts, room occupancy,
+    and unavailable periods. Official soft constraints: room capacity,
+    minimum working days, and curriculum compactness.
+    """
+    def __init__(self, courses, students_per_course, conflicts, rooms,
+                 days, periods_per_day, course_specs, curricula, unavailable):
+        self.course_specs = course_specs
+        self.curricula = curricula
+        self.unavailable = unavailable
+        super().__init__(courses, students_per_course, conflicts, rooms,
+                         days=days, periods_per_day=periods_per_day)
+        for i, event in enumerate(self.courses):
+            cid = event['course_id']
+            blocked = self.unavailable.get(cid, set())
+            self.allowed_slots[i] = {
+                day * self.periods_per_day + period
+                for day in range(self.days)
+                for period in range(self.periods_per_day)
+                if (day, period) not in blocked
+            }
+
+    def feasible_rooms(self, i):
+        # ITC room capacity is a SOFT constraint, not a hard restriction.
+        return list(range(len(self.rooms)))
+
+    def evaluate(self, ind):
+        hard = 0
+        # Hard constraints: no teacher/curriculum/course clashes, no room clash,
+        # and no assignment to an unavailable period.
+        for i, (ti, ri) in enumerate(ind.genes):
+            if not (0 <= ti < self.n_slots and 0 <= ri < len(self.rooms)):
+                hard += 1
+                continue
+            if ti not in self.allowed_slots[i]:
+                hard += 1
+            for j in range(i + 1, self.n):
+                tj, rj = ind.genes[j]
+                if ti == tj and self.conflicts[i][j]:
+                    hard += 1
+                if ti == tj and ri == rj:
+                    hard += 1
+
+        # ITC-2007 soft objective (lower is better).
+        soft = 0.0
+        # S1: room capacity penalty (one point per student above capacity).
+        for i, (slot, room_idx) in enumerate(ind.genes):
+            if 0 <= room_idx < len(self.rooms):
+                event = self.courses[i]
+                enrolled = self.students_per_course[event['id']]
+                soft += max(0, enrolled - self.rooms[room_idx]['capacity'])
+
+        # S2: minimum working days (5 points per missing day per course).
+        course_days = defaultdict(set)
+        for i, (slot, _room) in enumerate(ind.genes):
+            course_days[self.courses[i]['course_id']].add(slot // self.periods_per_day)
+        for cid, spec in self.course_specs.items():
+            missing = max(0, spec['min_days'] - len(course_days[cid]))
+            soft += 5 * missing
+
+        # S3: room stability (one point for each additional room used by a course).
+        course_rooms = defaultdict(set)
+        for i, (_slot, room_idx) in enumerate(ind.genes):
+            course_rooms[self.courses[i]['course_id']].add(room_idx)
+        for used_rooms in course_rooms.values():
+            soft += max(0, len(used_rooms) - 1)
+
+        # S4: curriculum compactness (2 points for each isolated lecture).
+        for curriculum_courses in self.curricula.values():
+            by_day = defaultdict(set)
+            for i, event in enumerate(self.courses):
+                if event['course_id'] in curriculum_courses:
+                    slot = ind.genes[i][0]
+                    by_day[slot // self.periods_per_day].add(slot % self.periods_per_day)
+            for periods in by_day.values():
+                for period in periods:
+                    if (period - 1 not in periods) and (period + 1 not in periods):
+                        soft += 2
+
+        # Additional research objective: room-load imbalance.
+        usage = Counter()
+        for i, (_slot, room_idx) in enumerate(ind.genes):
+            if 0 <= room_idx < len(self.rooms):
+                usage[room_idx] += self.students_per_course[self.courses[i]['id']]
+        loads = [usage[r] / max(1, self.rooms[r]['capacity']) for r in range(len(self.rooms))]
+        mean = sum(loads) / len(loads) if loads else 0.0
+        imbalance = sum((x - mean) ** 2 for x in loads) / len(loads) if loads else 0.0
+        ind.objectives = (float(hard), float(soft), float(imbalance))
+        return ind.objectives
+
+
+def parse_itc_course_dataset(path):
+    """Parse an ITC-2007 curriculum-based .ctt benchmark file."""
+    lines = Path(path).read_text(encoding='utf-8-sig').splitlines()
+    headers = {}
+    sections = defaultdict(list)
+    section = None
+    known_sections = {'COURSES', 'ROOMS', 'CURRICULA', 'UNAVAILABILITY_CONSTRAINTS'}
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith('#') or line == 'END.':
+            continue
+        if line.endswith(':') and line[:-1] in known_sections:
+            section = line[:-1]
+            continue
+        if section is None and ':' in line:
+            key, value = line.split(':', 1)
+            headers[key.strip().lower()] = value.strip()
+        elif section:
+            sections[section].append(line)
+
+    try:
+        days = int(headers['days'])
+        periods_per_day = int(headers['periods_per_day'])
+        int(headers['courses']); int(headers['rooms'])
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f'Invalid or incomplete ITC .ctt header in {path}') from exc
+
+    course_specs = {}
+    for line in sections['COURSES']:
+        parts = line.split()
+        if len(parts) != 5:
+            raise ValueError(f'Invalid course row: {line}')
+        cid, teacher, lectures, min_days, students = parts
+        course_specs[cid] = {
+            'teacher': teacher, 'lectures': int(lectures),
+            'min_days': int(min_days), 'students': int(students)
+        }
+
+    rooms = []
+    for line in sections['ROOMS']:
+        parts = line.split()
+        if len(parts) != 2:
+            raise ValueError(f'Invalid room row: {line}')
+        rooms.append({'id': parts[0], 'capacity': int(parts[1]), 'features': []})
+
+    curricula = {}
+    for line in sections['CURRICULA']:
+        parts = line.split()
+        if len(parts) < 2:
+            raise ValueError(f'Invalid curriculum row: {line}')
+        name, count = parts[0], int(parts[1])
+        members = parts[2:]
+        if len(members) != count:
+            raise ValueError(f'Curriculum {name}: expected {count} courses, got {len(members)}')
+        curricula[name] = set(members)
+
+    unavailable = defaultdict(set)
+    for line in sections['UNAVAILABILITY_CONSTRAINTS']:
+        parts = line.split()
+        if len(parts) != 3:
+            raise ValueError(f'Invalid unavailability row: {line}')
+        cid, day, period = parts[0], int(parts[1]), int(parts[2])
+        if cid not in course_specs or not (0 <= day < days and 0 <= period < periods_per_day):
+            raise ValueError(f'Invalid unavailability constraint: {line}')
+        unavailable[cid].add((day, period))
+
+    # Create one chromosome gene for every required lecture.
+    events, counts = [], {}
+    for cid, spec in course_specs.items():
+        for lecture_no in range(1, spec['lectures'] + 1):
+            event_id = f'{cid}#L{lecture_no}'
+            events.append({'id': event_id, 'name': cid, 'course_id': cid,
+                           'course_code': cid, 'lecture_no': lecture_no})
+            counts[event_id] = spec['students']
+
+    # Course-level conflict graph expanded to lecture-level events.
+    course_conflicts = {cid: set() for cid in course_specs}
+    teacher_courses = defaultdict(list)
+    for cid, spec in course_specs.items():
+        teacher_courses[spec['teacher']].append(cid)
+    for taught in teacher_courses.values():
+        for a in taught:
+            course_conflicts[a].update(x for x in taught if x != a)
+    for members in curricula.values():
+        for a in members:
+            course_conflicts[a].update(x for x in members if x != a)
+    event_idx = {event['id']: i for i, event in enumerate(events)}
+    conflicts = [[False] * len(events) for _ in events]
+    for i, a in enumerate(events):
+        for j in range(i + 1, len(events)):
+            b = events[j]
+            if a['course_id'] == b['course_id'] or b['course_id'] in course_conflicts[a['course_id']]:
+                conflicts[i][j] = conflicts[j][i] = True
+
+    problem = ITCCourseTimetablingProblem(
+        events, counts, conflicts, rooms, days, periods_per_day,
+        course_specs, curricula, unavailable
+    )
+    return problem
+
 def parse_toronto(crs_path, stu_path):
     courses=[]; counts={}
     for line in Path(crs_path).read_text().splitlines():
@@ -347,28 +542,48 @@ def make_demo_rooms(courses, counts, number=None):
 
 def save_outputs(best, problem, out_dir, history=None):
     out=Path(out_dir); out.mkdir(parents=True,exist_ok=True)
-    with (out/'timetable.csv').open('w',newline='') as f:
-        w=csv.writer(f); w.writerow(['course_id','timeslot','day','period','room'])
+    with (out/'timetable.csv').open('w',newline='',encoding='utf-8') as f:
+        w=csv.writer(f)
+        is_course_instance = isinstance(problem, ITCCourseTimetablingProblem)
+        w.writerow(['course_id','lecture','timeslot','day','period','room'] if is_course_instance
+                   else ['course_id','timeslot','day','period','room'])
         for i,(slot,room) in enumerate(best.genes):
-            w.writerow([problem.courses[i]['id'],slot,slot//problem.periods_per_day+1,
-                        slot%problem.periods_per_day+1,problem.rooms[room]['id']])
-    (out/'metrics.json').write_text(json.dumps(problem.validate(best),indent=2))
+            event=problem.courses[i]
+            row=[event.get('course_code', event['id']), slot,
+                 slot//problem.periods_per_day+1,
+                 slot%problem.periods_per_day+1,problem.rooms[room]['id']]
+            if is_course_instance:
+                row.insert(1, event.get('lecture_no', ''))
+            w.writerow(row)
+    (out/'metrics.json').write_text(json.dumps(problem.validate(best),indent=2),encoding='utf-8')
     if history is not None:
-        with (out/'convergence.csv').open('w',newline='') as f:
+        with (out/'convergence.csv').open('w',newline='',encoding='utf-8') as f:
             w=csv.DictWriter(f,fieldnames=history[0].keys() if history else ['generation']); w.writeheader(); w.writerows(history)
 
 def main():
     ap=argparse.ArgumentParser(description='Hybrid multi-objective GA timetable generator')
-    ap.add_argument('--dataset',default='car-s-91'); ap.add_argument('--population',type=int,default=60)
+    ap.add_argument('--problem',choices=['exam','course'],default='exam',
+                    help='Dataset family: Toronto examination timetabling or ITC course timetabling')
+    ap.add_argument('--dataset',default='car-s-91',help='Dataset ID (e.g. car-s-91 for exam, comp01 for course)')
+    ap.add_argument('--population',type=int,default=60)
     ap.add_argument('--generations',type=int,default=200); ap.add_argument('--workers',type=int,default=1)
     ap.add_argument('--seed',type=int,default=42); ap.add_argument('--selection',choices=['tournament','rank','roulette'],default='tournament')
     ap.add_argument('--crossover',choices=['single_point','multi_point','uniform'],default='multi_point')
     ap.add_argument('--out',default='outputs'); ap.add_argument('--no-local-search',action='store_true')
     args=ap.parse_args(); root=Path(__file__).resolve().parents[2]
-    base=root/'dataset_exam'/'toronto'/args.dataset
-    courses,counts,conflicts,enrollments=parse_toronto(str(base)+'.crs',str(base)+'.stu')
-    rooms=make_demo_rooms(courses,counts)
-    p=TimetablingProblem(courses,counts,conflicts,rooms,enrollments=enrollments)
+    if args.problem == 'course':
+        dataset_path = root/'dataset_course'/f'{args.dataset}.ctt'
+        if not dataset_path.exists():
+            ap.error(f'Course dataset not found: {dataset_path}')
+        p = parse_itc_course_dataset(dataset_path)
+    else:
+        base=root/'dataset_exam'/'toronto'/args.dataset
+        crs, stu = Path(str(base)+'.crs'), Path(str(base)+'.stu')
+        if not crs.exists() or not stu.exists():
+            ap.error(f'Toronto dataset files not found: {crs} and {stu}')
+        courses,counts,conflicts,enrollments=parse_toronto(str(crs),str(stu))
+        rooms=make_demo_rooms(courses,counts)
+        p=TimetablingProblem(courses,counts,conflicts,rooms,enrollments=enrollments)
     kw=dict(population_size=args.population,generations=args.generations,selection=args.selection,
             crossover=args.crossover,local_search=not args.no_local_search,seed=args.seed)
     if args.workers>1:
@@ -376,6 +591,7 @@ def main():
     else:
         ga=HybridGeneticAlgorithm(p,**kw); best,pareto=ga.run(); history=ga.history
     save_outputs(best,p,args.out,history)
+    print('Problem:', args.problem, '| Dataset:', args.dataset)
     print('Best objectives (hard, soft, room imbalance):',best.objectives)
     print('Validation:',p.validate(best)); print('Saved timetable and metrics to',args.out)
 
