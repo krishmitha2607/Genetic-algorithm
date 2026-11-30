@@ -94,7 +94,8 @@ class TimetablingProblem:
         soft = 0.0
         if self.enrollments:
             for enrolled in self.enrollments.values():
-                valid = [self.courses_index[c] for c in enrolled if c in self.courses_index]
+                course_index = self.courses_index
+                valid = [course_index[c] for c in enrolled if c in course_index]
                 by_day = defaultdict(list)
                 for i in valid:
                     t = ind.genes[i][0]
