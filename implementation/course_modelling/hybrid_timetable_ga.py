@@ -226,10 +226,12 @@ def crossover(a, b, rng, mode='multi_point'):
 class HybridGeneticAlgorithm:
     def __init__(self, problem, population_size=60, generations=200, crossover_rate=.85,
                  mutation_rate=.08, selection='tournament', crossover='multi_point',
-                 local_search=True, tabu_size=20, adaptive=True, seed=42):
+                 local_search=True, tabu_size=20, adaptive=True, seed=42,
+                 tabu_enabled=True):
         self.p=problem; self.size=max(4,population_size); self.generations=generations
         self.pc=crossover_rate; self.pm=mutation_rate; self.selection=selection; self.cross=crossover
         self.local_search=local_search; self.tabu_size=tabu_size; self.adaptive=adaptive
+        self.tabu_enabled=tabu_enabled
         self.rng=random.Random(seed); self.history=[]; self.tabu=[]
 
     def make_individual(self):
@@ -250,26 +252,64 @@ class HybridGeneticAlgorithm:
         return ind
 
     def local_improve(self, ind, steps=10):
-        current=ind.clone(); self.p.evaluate(current); best=current.clone()
+        """Improve an individual using neighbourhood search.
+
+        Tabu Search is optional. When tabu_enabled is False, the same
+        neighbourhood operators run without consulting or updating tabu memory.
+        When True, recently visited solutions are temporarily forbidden,
+        subject to the aspiration criterion.
+        """
+        current = ind.clone()
+        self.p.evaluate(current)
+        best = current.clone()
+
         for _ in range(steps):
-            cand=current.clone(); move=self.rng.random()
-            if move < .55: # move one course
-                i=self.rng.randrange(self.p.n); rooms=self.p.feasible_rooms(i) or list(range(len(self.p.rooms)))
-                cand.genes[i]=(self.rng.choice(self.p.feasible_timeslots(i) or list(range(self.p.n_slots))),self.rng.choice(rooms))
-            elif move < .85 and self.p.n>1: # swap two course slots (swap neighbourhood)
-                i,j=self.rng.sample(range(self.p.n),2); ti,ri=cand.genes[i]; tj,rj=cand.genes[j]
-                cand.genes[i]=(tj,ri); cand.genes[j]=(ti,rj)
-            else: # segment reversal / 2-opt-style neighbourhood
-                if self.p.n>2:
-                    i,j=sorted(self.rng.sample(range(self.p.n),2)); cand.genes[i:j+1]=reversed(cand.genes[i:j+1])
-            self.p.repair(cand,self.rng); self.p.evaluate(cand)
-            key=tuple(cand.genes)
-            tabu=key in self.tabu
-            if (not tabu or dominates(cand,best)) and (dominates(cand,current) or cand.objectives < current.objectives):
-                current=cand
-                if dominates(cand,best) or cand.objectives < best.objectives: best=cand.clone()
-            self.tabu.append(key)
-            if len(self.tabu)>self.tabu_size: self.tabu.pop(0)
+            cand = current.clone()
+            move = self.rng.random()
+
+            if move < .55:  # Move one course/lecture
+                i = self.rng.randrange(self.p.n)
+                rooms = self.p.feasible_rooms(i) or list(range(len(self.p.rooms)))
+                slots = self.p.feasible_timeslots(i) or list(range(self.p.n_slots))
+                cand.genes[i] = (self.rng.choice(slots), self.rng.choice(rooms))
+
+            elif move < .85 and self.p.n > 1:  # Swap two course/lecture slots
+                i, j = self.rng.sample(range(self.p.n), 2)
+                ti, ri = cand.genes[i]
+                tj, rj = cand.genes[j]
+                cand.genes[i] = (tj, ri)
+                cand.genes[j] = (ti, rj)
+
+            else:  # Segment reversal / 2-opt-style neighbourhood
+                if self.p.n > 2:
+                    i, j = sorted(self.rng.sample(range(self.p.n), 2))
+                    cand.genes[i:j+1] = reversed(cand.genes[i:j+1])
+
+            self.p.repair(cand, self.rng)
+            self.p.evaluate(cand)
+
+            key = tuple(cand.genes)
+
+            # Only apply tabu restrictions when Tabu Search is enabled.
+            is_tabu = self.tabu_enabled and key in self.tabu
+
+            # Aspiration: allow a tabu solution if it dominates the
+            # best solution found so far.
+            aspiration = self.tabu_enabled and dominates(cand, best)
+
+            if (not is_tabu or aspiration) and (
+                dominates(cand, current) or cand.objectives < current.objectives
+            ):
+                current = cand
+                if dominates(cand, best) or cand.objectives < best.objectives:
+                    best = cand.clone()
+
+            # Maintain tabu memory only in the Tabu Search configuration.
+            if self.tabu_enabled:
+                self.tabu.append(key)
+                if len(self.tabu) > self.tabu_size:
+                    self.tabu.pop(0)
+
         return best
 
     def run(self):
