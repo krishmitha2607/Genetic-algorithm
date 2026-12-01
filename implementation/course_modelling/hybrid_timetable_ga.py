@@ -227,126 +227,250 @@ class HybridGeneticAlgorithm:
     def __init__(self, problem, population_size=60, generations=200, crossover_rate=.85,
                  mutation_rate=.08, selection='tournament', crossover='multi_point',
                  local_search=True, tabu_size=20, adaptive=True, seed=42,
-                 tabu_enabled=True):
-        self.p=problem; self.size=max(4,population_size); self.generations=generations
-        self.pc=crossover_rate; self.pm=mutation_rate; self.selection=selection; self.cross=crossover
-        self.local_search=local_search; self.tabu_size=tabu_size; self.adaptive=adaptive
-        self.tabu_enabled=tabu_enabled
-        self.rng=random.Random(seed); self.history=[]; self.tabu=[]
+                 tabu_enabled=True, tabu_neighborhood_size=8):
+        self.p = problem
+        self.size = max(4, int(population_size))
+        self.generations = int(generations)
+        if self.generations < 1:
+            raise ValueError("generations must be at least 1")
+        self.pc = crossover_rate
+        self.pm = mutation_rate
+        self.selection = selection
+        self.cross = crossover
+        self.local_search = local_search
+        self.tabu_size = max(1, int(tabu_size))
+        self.tabu_neighborhood_size = max(1, int(tabu_neighborhood_size))
+        self.adaptive = adaptive
+        self.tabu_enabled = tabu_enabled
+
+        # Keep the evolutionary random stream independent from local search.
+        # This makes paired runs comparable when local search is enabled.
+        self.rng = random.Random(seed)
+        self.local_rng = random.Random(seed + 1000003)
+        self.history = []
+        self.tabu = []
 
     def make_individual(self):
-        genes=[]
+        genes = []
         for i in range(self.p.n):
-            rooms=self.p.feasible_rooms(i) or list(range(len(self.p.rooms)))
-            slots=self.p.feasible_timeslots(i) or list(range(self.p.n_slots))
+            rooms = self.p.feasible_rooms(i) or list(range(len(self.p.rooms)))
+            slots = self.p.feasible_timeslots(i) or list(range(self.p.n_slots))
             genes.append((self.rng.choice(slots), self.rng.choice(rooms)))
-        ind=Individual(genes); self.p.repair(ind,self.rng); self.p.evaluate(ind); return ind
+        ind = Individual(genes)
+        self.p.repair(ind, self.rng)
+        self.p.evaluate(ind)
+        return ind
 
     def mutate(self, ind, rate):
         for i in range(self.p.n):
             if self.rng.random() < rate:
-                rooms=self.p.feasible_rooms(i) or list(range(len(self.p.rooms)))
-                t,r=ind.genes[i]
-                if self.rng.random()<.7: ind.genes[i]=(self.rng.choice(self.p.feasible_timeslots(i) or list(range(self.p.n_slots))),r)
-                else: ind.genes[i]=(t,self.rng.choice(rooms))
+                rooms = self.p.feasible_rooms(i) or list(range(len(self.p.rooms)))
+                t, r = ind.genes[i]
+                if self.rng.random() < .7:
+                    slots = self.p.feasible_timeslots(i) or list(range(self.p.n_slots))
+                    ind.genes[i] = (self.rng.choice(slots), r)
+                else:
+                    ind.genes[i] = (t, self.rng.choice(rooms))
         return ind
 
     def local_improve(self, ind, steps=10):
-        """Improve an individual using neighbourhood search.
+        """Apply neighbourhood search, optionally using a Tabu Search strategy.
 
-        Tabu Search is optional. When tabu_enabled is False, the same
-        neighbourhood operators run without consulting or updating tabu memory.
-        When True, recently visited solutions are temporarily forbidden,
-        subject to the aspiration criterion.
+        Without tabu, this is best-improvement local search: only improving
+        neighbours are accepted. With tabu enabled, the search generates a
+        neighbourhood, rejects recently reversed moves (unless aspiration
+        applies), and may accept a non-improving move to escape a local optimum.
+
+        Tabu memory stores move attributes rather than complete schedules.
+        It is scoped to this local-search trajectory.
         """
         current = ind.clone()
         self.p.evaluate(current)
         best = current.clone()
+        self.tabu = []
 
-        for _ in range(steps):
-            cand = current.clone()
-            move = self.rng.random()
+        for _ in range(max(0, int(steps))):
+            candidates = []
 
-            if move < .55:  # Move one course/lecture
-                i = self.rng.randrange(self.p.n)
-                rooms = self.p.feasible_rooms(i) or list(range(len(self.p.rooms)))
-                slots = self.p.feasible_timeslots(i) or list(range(self.p.n_slots))
-                cand.genes[i] = (self.rng.choice(slots), self.rng.choice(rooms))
+            for _ in range(self.tabu_neighborhood_size):
+                cand = current.clone()
+                old_genes = list(current.genes)
+                move_type = self.local_rng.random()
 
-            elif move < .85 and self.p.n > 1:  # Swap two course/lecture slots
-                i, j = self.rng.sample(range(self.p.n), 2)
-                ti, ri = cand.genes[i]
-                tj, rj = cand.genes[j]
-                cand.genes[i] = (tj, ri)
-                cand.genes[j] = (ti, rj)
+                if move_type < .55:
+                    # Reassign one lecture to a different time/room.
+                    i = self.local_rng.randrange(self.p.n)
+                    rooms = self.p.feasible_rooms(i) or list(range(len(self.p.rooms)))
+                    slots = self.p.feasible_timeslots(i) or list(range(self.p.n_slots))
+                    cand.genes[i] = (
+                        self.local_rng.choice(slots),
+                        self.local_rng.choice(rooms),
+                    )
+                elif move_type < .85 and self.p.n > 1:
+                    # Swap the timeslots of two lectures.
+                    i, j = self.local_rng.sample(range(self.p.n), 2)
+                    ti, ri = cand.genes[i]
+                    tj, rj = cand.genes[j]
+                    cand.genes[i] = (tj, ri)
+                    cand.genes[j] = (ti, rj)
+                elif self.p.n > 2:
+                    # Segment reversal.
+                    i, j = sorted(self.local_rng.sample(range(self.p.n), 2))
+                    cand.genes[i:j + 1] = reversed(cand.genes[i:j + 1])
 
-            else:  # Segment reversal / 2-opt-style neighbourhood
-                if self.p.n > 2:
-                    i, j = sorted(self.rng.sample(range(self.p.n), 2))
-                    cand.genes[i:j+1] = reversed(cand.genes[i:j+1])
+                self.p.repair(cand, self.local_rng)
+                self.p.evaluate(cand)
 
-            self.p.repair(cand, self.rng)
-            self.p.evaluate(cand)
+                changes = tuple(
+                    (idx, old_genes[idx], cand.genes[idx])
+                    for idx in range(self.p.n)
+                    if old_genes[idx] != cand.genes[idx]
+                )
+                if not changes:
+                    continue
 
-            key = tuple(cand.genes)
+                reverse_move = tuple(
+                    (idx, new_gene, old_gene)
+                    for idx, old_gene, new_gene in changes
+                )
+                candidates.append((cand, changes, reverse_move))
 
-            # Only apply tabu restrictions when Tabu Search is enabled.
-            is_tabu = self.tabu_enabled and key in self.tabu
+            if not candidates:
+                break
 
-            # Aspiration: allow a tabu solution if it dominates the
-            # best solution found so far.
-            aspiration = self.tabu_enabled and dominates(cand, best)
+            admissible = []
+            for cand, move, reverse_move in candidates:
+                is_tabu = self.tabu_enabled and move in self.tabu
+                aspiration = (
+                    self.tabu_enabled
+                    and (
+                        dominates(cand, best)
+                        or cand.objectives < best.objectives
+                    )
+                )
+                if not is_tabu or aspiration:
+                    admissible.append((cand, reverse_move))
 
-            if (not is_tabu or aspiration) and (
-                dominates(cand, current) or cand.objectives < current.objectives
-            ):
-                current = cand
-                if dominates(cand, best) or cand.objectives < best.objectives:
-                    best = cand.clone()
+            if not admissible:
+                break
 
-            # Maintain tabu memory only in the Tabu Search configuration.
+            # Lexicographic ordering follows the project's objective priority:
+            # hard violations, official soft score, then room imbalance.
+            selected, selected_reverse_move = min(
+                admissible, key=lambda item: item[0].objectives
+            )
+
             if self.tabu_enabled:
-                self.tabu.append(key)
+                # Tabu Search can move to a worse neighbour temporarily.
+                current = selected.clone()
+                self.tabu.append(selected_reverse_move)
                 if len(self.tabu) > self.tabu_size:
                     self.tabu.pop(0)
+            else:
+                # Baseline local search accepts only a genuine improvement.
+                if (
+                    dominates(selected, current)
+                    or selected.objectives < current.objectives
+                ):
+                    current = selected.clone()
+                else:
+                    break
+
+            if dominates(current, best) or current.objectives < best.objectives:
+                best = current.clone()
 
         return best
 
     def run(self):
-        pop=[self.make_individual() for _ in range(self.size)]
-        nsga_rank(pop); best_scalar=math.inf; stagnant=0
+        pop = [self.make_individual() for _ in range(self.size)]
+        nsga_rank(pop)
+        best_scalar = math.inf
+        stagnant = 0
+
         for gen in range(self.generations):
-            # Adaptive parameter control: raise mutation during stagnation.
-            rate=min(.35,self.pm*(1.0+min(3.0,stagnant/12))) if self.adaptive else self.pm
-            crossover_rate=max(.55,min(.95,self.pc*(1.0 + (0.03 if stagnant >= 5 else -0.01)))) if self.adaptive else self.pc
-            children=[]
-            while len(children)<self.size:
-                p1=select_parent(pop,self.rng,self.selection); p2=select_parent(pop,self.rng,self.selection)
-                if self.rng.random()<crossover_rate: c1,c2=crossover(p1,p2,self.rng,self.cross)
-                else: c1,c2=p1.clone(),p2.clone()
-                for c in (c1,c2):
-                    self.mutate(c,rate); self.p.repair(c,self.rng); self.p.evaluate(c)
-                    if self.local_search and self.rng.random()<.25: c=self.local_improve(c,steps=5)
-                    children.append(c)
-                    if len(children)>=self.size: break
-            combined=pop+children
-            fronts=nsga_rank(combined); new=[]
-            for front in fronts:
-                if len(new)+len(front)<=self.size: new.extend(front)
+            rate = (
+                min(.35, self.pm * (1.0 + min(3.0, stagnant / 12)))
+                if self.adaptive else self.pm
+            )
+            crossover_rate = (
+                max(.55, min(.95, self.pc * (
+                    1.0 + (.03 if stagnant >= 5 else -.01)
+                )))
+                if self.adaptive else self.pc
+            )
+
+            children = []
+            while len(children) < self.size:
+                p1 = select_parent(pop, self.rng, self.selection)
+                p2 = select_parent(pop, self.rng, self.selection)
+
+                if self.rng.random() < crossover_rate:
+                    c1, c2 = crossover(p1, p2, self.rng, self.cross)
                 else:
-                    front.sort(key=lambda x:x.crowding,reverse=True)
-                    new.extend(front[:self.size-len(new)]); break
-            pop=new; nsga_rank(pop)
-            best=min(pop,key=lambda x:(x.objectives[0],x.objectives[1],x.objectives[2]))
-            scalar=best.objectives[0]*1e9+best.objectives[1]*1e3+best.objectives[2]
-            stagnant=stagnant+1 if scalar>=best_scalar else 0
-            best_scalar=min(best_scalar,scalar)
-            self.history.append({'generation':gen,'hard':best.objectives[0],'soft':best.objectives[1],
-                                 'room_imbalance':best.objectives[2],'mutation_rate':rate,
-                                 'crossover_rate':crossover_rate,'pareto_size':len(fronts[0]) if fronts else 0})
-            if best.objectives[0]==0 and best.objectives[1]==0: break
-        pareto=nsga_rank(pop)[0]
-        return min(pareto,key=lambda x:(x.objectives[0],x.objectives[1],x.objectives[2])), pareto
+                    c1, c2 = p1.clone(), p2.clone()
+
+                for child in (c1, c2):
+                    self.mutate(child, rate)
+                    self.p.repair(child, self.rng)
+                    self.p.evaluate(child)
+
+                    # The local-search decision uses its own random stream,
+                    # so it does not perturb the evolutionary GA sequence.
+                    if self.local_search and self.local_rng.random() < .25:
+                        child = self.local_improve(child, steps=5)
+
+                    children.append(child)
+                    if len(children) >= self.size:
+                        break
+
+            combined = pop + children
+            fronts = nsga_rank(combined)
+            new_population = []
+
+            for front in fronts:
+                if len(new_population) + len(front) <= self.size:
+                    new_population.extend(front)
+                else:
+                    front.sort(key=lambda x: x.crowding, reverse=True)
+                    remaining = self.size - len(new_population)
+                    new_population.extend(front[:remaining])
+                    break
+
+            pop = new_population
+            nsga_rank(pop)
+            generation_best = min(
+                pop,
+                key=lambda x: (
+                    x.objectives[0], x.objectives[1], x.objectives[2]
+                )
+            )
+            scalar = (
+                generation_best.objectives[0] * 1e9
+                + generation_best.objectives[1] * 1e3
+                + generation_best.objectives[2]
+            )
+            stagnant = stagnant + 1 if scalar >= best_scalar else 0
+            best_scalar = min(best_scalar, scalar)
+
+            self.history.append({
+                'generation': gen,
+                'hard': generation_best.objectives[0],
+                'soft': generation_best.objectives[1],
+                'room_imbalance': generation_best.objectives[2],
+                'mutation_rate': rate,
+                'crossover_rate': crossover_rate,
+                'pareto_size': len(fronts[0]) if fronts else 0,
+            })
+
+            if generation_best.objectives[0] == 0 and generation_best.objectives[1] == 0:
+                break
+
+        pareto = nsga_rank(pop)[0]
+        best = min(
+            pareto,
+            key=lambda x: (x.objectives[0], x.objectives[1], x.objectives[2])
+        )
+        return best, pareto
 
 # Optional process-parallel independent GA runs. Each worker evolves an independent island.
 def _island_worker(args):
