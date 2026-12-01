@@ -1,3 +1,4 @@
+
 import argparse
 import csv
 import time
@@ -19,14 +20,14 @@ def run_experiment(dataset, population, generations, seed, mode):
 
     problem = parse_itc_course_dataset(dataset_path)
 
-    # Keep local search enabled in both configurations.
-    # The only difference is whether Tabu Search is enabled.
-    if mode == "ga_local":
+    if mode == "ga":
+        local_search = False
         tabu_enabled = False
-    elif mode == "ga_tabu":
+    elif mode == "hybrid":
+        local_search = True
         tabu_enabled = True
     else:
-        raise ValueError(f"Unknown experiment mode: {mode}")
+        raise ValueError(f"Unknown mode: {mode}")
 
     ga = HybridGeneticAlgorithm(
         problem=problem,
@@ -35,7 +36,7 @@ def run_experiment(dataset, population, generations, seed, mode):
         mutation_rate=0.08,
         selection="tournament",
         crossover="multi_point",
-        local_search=True,
+        local_search=local_search,
         tabu_enabled=tabu_enabled,
         adaptive=False,
         seed=seed,
@@ -53,7 +54,6 @@ def run_experiment(dataset, population, generations, seed, mode):
         "generations": generations,
         "seed": seed,
         "algorithm": mode,
-        "tabu_enabled": tabu_enabled,
         "hard_violations": validation["hard_violations"],
         "soft_score": validation["soft_score"],
         "room_imbalance": validation["room_imbalance"],
@@ -68,12 +68,14 @@ def run_experiment(dataset, population, generations, seed, mode):
 def save_results(rows, output_dir):
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_file = output_dir / "ga_vs_tabu_raw.csv"
+    raw_file = output_dir / "ga_vs_hybrid_raw.csv"
+
     fields = [
         "dataset", "population", "generations", "seed",
-        "algorithm", "tabu_enabled", "hard_violations",
-        "soft_score", "room_imbalance", "feasible",
-        "execution_time_seconds", "pareto_size", "status", "error",
+        "algorithm", "hard_violations", "soft_score",
+        "room_imbalance", "feasible",
+        "execution_time_seconds", "pareto_size",
+        "status", "error"
     ]
 
     with raw_file.open("w", newline="", encoding="utf-8") as f:
@@ -82,17 +84,24 @@ def save_results(rows, output_dir):
         writer.writerows(rows)
 
     groups = defaultdict(list)
+
     for row in rows:
         if row["status"] == "success":
-            key = (row["dataset"], row["population"], row["algorithm"])
+            key = (
+                row["dataset"],
+                row["population"],
+                row["algorithm"]
+            )
             groups[key].append(row)
 
-    summary_file = output_dir / "ga_vs_tabu_summary.csv"
+    summary_file = output_dir / "ga_vs_hybrid_summary.csv"
+
     summary_fields = [
         "dataset", "population", "algorithm",
         "successful_runs", "feasible_runs",
         "mean_hard_violations", "mean_soft_score",
-        "mean_room_imbalance", "mean_execution_time_seconds",
+        "mean_room_imbalance",
+        "mean_execution_time_seconds"
     ]
 
     with summary_file.open("w", newline="", encoding="utf-8") as f:
@@ -101,12 +110,15 @@ def save_results(rows, output_dir):
 
         for (dataset, population, algorithm), runs in sorted(groups.items()):
             count = len(runs)
+
             writer.writerow({
                 "dataset": dataset,
                 "population": population,
                 "algorithm": algorithm,
                 "successful_runs": count,
-                "feasible_runs": sum(bool(r["feasible"]) for r in runs),
+                "feasible_runs": sum(
+                    bool(r["feasible"]) for r in runs
+                ),
                 "mean_hard_violations": sum(
                     float(r["hard_violations"]) for r in runs
                 ) / count,
@@ -127,63 +139,92 @@ def save_results(rows, output_dir):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Compare local search with and without Tabu Search"
+        description="Original GA vs Hybrid GA"
     )
+
     parser.add_argument(
-        "--datasets", nargs="+", default=["comp01", "comp02"]
+        "--datasets",
+        nargs="+",
+        default=["comp01", "comp02"]
     )
+
     parser.add_argument(
-        "--populations", nargs="+", type=int, default=[10]
+        "--populations",
+        nargs="+",
+        type=int,
+        default=[10]
     )
-    parser.add_argument("--generations", type=int, default=20)
-    parser.add_argument("--seeds", nargs="+", type=int, default=[42, 43])
+
+    parser.add_argument(
+        "--generations",
+        type=int,
+        default=20
+    )
+
+    parser.add_argument(
+        "--seeds",
+        nargs="+",
+        type=int,
+        default=[42, 43]
+    )
+
     parser.add_argument(
         "--out",
-        default="outputs/research_experiments/ga_vs_tabu",
+        default="outputs/research_experiments/ga_vs_hybrid"
     )
+
     args = parser.parse_args()
 
     rows = []
+
     configurations = [
-        (dataset, population, seed, mode)
+        (dataset, population, seed, algorithm)
         for dataset in args.datasets
         for population in args.populations
         for seed in args.seeds
-        for mode in ["ga_local", "ga_tabu"]
+        for algorithm in ["ga", "hybrid"]
     ]
 
     total = len(configurations)
-    print("Starting GA vs GA + Tabu Search experiment")
-    print("Local search is enabled in both configurations.")
+
+    print("Starting Original GA vs Hybrid GA experiment")
     print("Total runs:", total)
 
-    for number, (dataset, population, seed, mode) in enumerate(
+    for number, (dataset, population, seed, algorithm) in enumerate(
         configurations, start=1
     ):
+
         print(
-            f"\nRun {number}/{total} | Dataset: {dataset} | "
-            f"Population: {population} | Configuration: {mode} | Seed: {seed}"
+            f"\nRun {number}/{total} | "
+            f"Dataset: {dataset} | "
+            f"Population: {population} | "
+            f"Algorithm: {algorithm} | "
+            f"Seed: {seed}"
         )
 
         try:
             result = run_experiment(
-                dataset, population, args.generations, seed, mode
+                dataset,
+                population,
+                args.generations,
+                seed,
+                algorithm
             )
+
             print(
                 f"Hard: {result['hard_violations']} | "
                 f"Soft: {result['soft_score']} | "
-                f"Room imbalance: {result['room_imbalance']} | "
                 f"Feasible: {result['feasible']} | "
                 f"Time: {result['execution_time_seconds']} seconds"
             )
+
         except Exception as exc:
             result = {
                 "dataset": dataset,
                 "population": population,
                 "generations": args.generations,
                 "seed": seed,
-                "algorithm": mode,
-                "tabu_enabled": mode == "ga_tabu",
+                "algorithm": algorithm,
                 "hard_violations": "",
                 "soft_score": "",
                 "room_imbalance": "",
@@ -193,6 +234,7 @@ def main():
                 "status": "failed",
                 "error": str(exc),
             }
+
             print("Experiment failed:", exc)
 
         rows.append(result)
